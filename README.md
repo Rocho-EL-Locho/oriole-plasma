@@ -16,20 +16,30 @@ Part of the unofficial [Pixel 6 port of Nura (formerly postmarketOS)](https://gi
 |---|---|---|
 | `src/oriole-brightness-default` | `/usr/lib/oriole-plasma/` | Writes Android's auto-brightness curve as KWin's starting curve and switches automatic brightness on. |
 | `systemd/plasma-kwin_wayland-oriole.conf` | `/usr/lib/systemd/user/plasma-kwin_wayland.service.d/50-oriole.conf` | Runs the script above before KWin starts (`ExecStartPre=-`, so a failure never stops KWin). |
+| `src/oriole-lock-on-login` | `/usr/lib/oriole-plasma/` | After a login at the greeter, Plasma does not lock again right away (`LockOnStart=false` for the user). Runs before KWin from the same drop-in. |
 | `config/kwinrc` | `/etc/xdg/kwinrc` | `DoubleTapWakeup=false`. |
 
 - **Brightness curve.** KWin starts with "always 100 %" and only learns from the brightness slider. The script enters the
   curve of the stock Android image (lux to nits, mapped linearly onto the panel steps 4...2047) for the connector
   `DSI-1` in `~/.config/kwinoutputconfig.json`, but only while KWin's default is still there. A learned curve and a
   later switch-off by the user stay untouched. Above 500 nits the sun mode (HBM) begins; oriole-sensors switches it on.
+- **One PIN prompt.** postmarketOS ships `/etc/xdg/kscreenlockerrc` with `LockOnStart=true`, because it expects Plasma
+  Mobile to start without a login screen. With the greeter phrog in front, the PIN was asked twice: at phrog, then at
+  Plasma's lock screen. If the session was opened by greetd and no greetd configuration logs in automatically
+  (`[initial_session]`), the script sets `LockOnStart=false` in `~/.config/kscreenlockerrc`. The lock screen after display
+  off and resume is unchanged. If a session starts without a password, a value written by the script is removed again,
+  so the lock right after start applies. A value set by the user is never touched.
 - **Proximity sensor.** With double-tap wakeup enabled, KWin would keep the proximity sensor running whenever the screen
   is dark (protection against double taps in a pocket). Double tap does not wake the phone anyway, because the touch panel
   is off while the screen is dark, so the setting is turned off.
 
 ## Undo
 
-Delete `autoBrightnessCurve` in `~/.config/kwinoutputconfig.json` and log in again (the starting value is then
-written again); to stop it for good, remove the drop-in `50-oriole.conf`.
+- Brightness: delete `autoBrightnessCurve` in `~/.config/kwinoutputconfig.json` and log in again (the starting value is
+  then written again).
+- Lock right after login: `kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnStart --type bool true`
+  (a value set by the user is kept).
+- To stop both for good, remove the drop-in `50-oriole.conf`.
 
 ## Requirements
 
