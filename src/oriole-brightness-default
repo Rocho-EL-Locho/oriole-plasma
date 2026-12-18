@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Android's auto-brightness curve as the starting value in KWin's screen settings (Pixel 6).
+
+KWin starts with "always 100 %" and only learns from the brightness slider. This script runs before KWin
+(plasma-kwin_wayland.service) and writes the curve of the stock image as long as KWin's default is still in place; it
+also switches automatic brightness on, like Android. A learned curve and a later switch-off are left untouched.
+Back to the starting value: delete autoBrightnessCurve in ~/.config/kwinoutputconfig.json and log in again.
+"""
+import json
+import os
+import sys
+
+H = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [H, "/usr/lib/oriole-sensors"]
+from ambient_light import LUX, NITS  # noqa: E402
+
+# displayconfig screenBrightnessMap: 2...500 nits in the normal range, linear onto the panel steps 4...2047. Above that the
+# sun mode (HBM) begins; oriole-sensors switches it on, KWin then stands at 100 %.
+NITS_MIN, NITS_MAX, STEP_MIN, STEP_MAX = 2.0, 500.0, 4, 2047
+
+
+def brightness(nits):
+    """KWin's brightness 0...1 for the luminance; KWin sets the panel step 1 + brightness * (STEP_MAX - 1)."""
+    step = STEP_MIN + (nits - NITS_MIN) / (NITS_MAX - NITS_MIN) * (STEP_MAX - STEP_MIN)
+    return round(min((step - 1) / (STEP_MAX - 1), 1.0), 4)
+
+
+def curve():
+    points = []
+    for i, (lux, nits) in enumerate(zip(LUX, NITS)):
+        if nits >= NITS_MAX:        # intersection with the upper limit
+            a, b = NITS[i - 1], LUX[i - 1]
+            return points + [[round(b + (NITS_MAX - a) / (nits - a) * (lux - b)), 1.0]]
+        points.append([lux, brightness(nits)])
+    return points
+
+
+def apply(path, connector="DSI-1"):
+    """True if the default was written."""
+    with open(path) as f:
+        d = json.load(f)
+    hits = [o for part in d if part.get("name") == "outputs" for o in part.get("data", ())
+            if o.get("connectorName") == connector and o.get("autoBrightnessCurve") in (None, [], [[0, 1]])]
+    for o in hits:
+        o["autoBrightnessCurve"], o["automaticBrightness"] = curve(), True
+    if hits:
+        new = path + ".oriole"
+        with open(new, "w") as f:
+            json.dump(d, f, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(new, os.stat(path).st_mode & 0o777)
+        os.replace(new, path)
+    return bool(hits)
+
+
+if __name__ == "__main__":
+    target = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "kwinoutputconfig.json")
+    try:
+        if apply(target):
+            print("Android's brightness curve written")
+    except FileNotFoundError:       # first start of KWin: at the next login
+        pass
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        print("oriole-brightness-default: %s: %s" % (target, e), file=sys.stderr)

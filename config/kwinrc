@@ -1,0 +1,4 @@
+# Pixel 6: otherwise KWin would keep the proximity sensor running whenever the screen is dark (protection against double taps in a pocket).
+# Double tap does not wake the phone here anyway, the touch panel is off while the screen is dark.
+[Wayland]
+DoubleTapWakeup=false
