@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 (2026-12-20)
+
+- New: `50_kdeconnect.nft` lets KDE Connect (TCP and UDP 1714-1764) and mDNS (UDP 5353) in on Wi-Fi. Without a rule the
+  postmarketOS firewall dropped them: KDE Connect peers retried about twice a second and woke the phone from deep sleep
+  every time, and pairing from a desktop did not work. Never on mobile data.
+
 ## 1.1.0 (2026-12-18)
 
 - New: `oriole-lock-on-login` runs before KWin and stops the second PIN prompt after a login at the greeter

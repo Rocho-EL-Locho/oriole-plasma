@@ -1,0 +1,14 @@
+#!/usr/sbin/nft -f
+# Pixel 6, Plasma Mobile: KDE Connect and mDNS on Wi-Fi.
+# postmarketOS drops every incoming connection without its own rule. KDE Connect peers (desktops, other
+# phones) then never reach the phone: they retry about twice a second, and every attempt wakes the phone
+# from deep sleep. Answers to the phone's own mDNS queries were dropped as well. Wi-Fi only, never on
+# mobile data (rmnet*, wwan*).
+
+table inet filter {
+	chain input {
+		iifname "wlan*" tcp dport 1714-1764 accept comment "KDE Connect on Wi-Fi"
+		iifname "wlan*" udp dport 1714-1764 accept comment "KDE Connect discovery on Wi-Fi"
+		iifname "wlan*" udp dport 5353 accept comment "mDNS on Wi-Fi"
+	}
+}

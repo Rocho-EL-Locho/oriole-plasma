@@ -18,7 +18,12 @@ Part of the unofficial [Pixel 6 port of Nura (formerly postmarketOS)](https://gi
 | `systemd/plasma-kwin_wayland-oriole.conf` | `/usr/lib/systemd/user/plasma-kwin_wayland.service.d/50-oriole.conf` | Runs the script above before KWin starts (`ExecStartPre=-`, so a failure never stops KWin). |
 | `src/oriole-lock-on-login` | `/usr/lib/oriole-plasma/` | After a login at the greeter, Plasma does not lock again right away (`LockOnStart=false` for the user). Runs before KWin from the same drop-in. |
 | `config/kwinrc` | `/etc/xdg/kwinrc` | `DoubleTapWakeup=false`. |
+| `config/50_kdeconnect.nft` | `/etc/nftables.d/50_kdeconnect.nft` | Lets KDE Connect (ports 1714-1764) and mDNS in on Wi-Fi. |
 
+- **KDE Connect through the firewall.** postmarketOS drops every incoming connection without its own rule, and there was
+  none for KDE Connect. Paired desktops and phones then never reached the phone; they retried about twice a second, and
+  every attempt woke the phone from deep sleep (about 190 mA instead of a few dozen with Wi-Fi kept on in sleep).
+  Answers to the phone's own mDNS queries were dropped too. The rule only applies to Wi-Fi, never to mobile data.
 - **Brightness curve.** KWin starts with "always 100 %" and only learns from the brightness slider. The script enters the
   curve of the stock Android image (lux to nits, mapped linearly onto the panel steps 4...2047) for the connector
   `DSI-1` in `~/.config/kwinoutputconfig.json`, but only while KWin's default is still there. A learned curve and a
