@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0 (2026-12-22)
+
+- New: `oriole-alarm` keeps the phone awake while an alarm or timer of KClock rings. KClock woke the phone from deep sleep on time,
+  but after 31 s PowerDevil put it back to sleep in the middle of the ringing, and the screen stayed dark. Now it rings for the
+  time set in the alarm with the screen on, then the screen goes off and the phone sleeps again. Checked on the phone from deep
+  sleep, on the cable: ringing to the end, and dismissed after 20 s.
+- Like on Android an alarm sounds on a muted phone too: the default output is unmuted and raised to at least 60 % while it rings.
+  Checked with an output without a speaker, not yet by ear. Off with `ORIOLE_ALARM_SOUND=off`.
+
 ## 1.2.0 (2026-12-20)
 
 - New: `50_kdeconnect.nft` lets KDE Connect (TCP and UDP 1714-1764) and mDNS (UDP 5353) in on Wi-Fi. Without a rule the

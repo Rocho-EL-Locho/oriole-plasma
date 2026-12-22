@@ -1,0 +1,14 @@
+[Unit]
+Description=Pixel 6: a ringing alarm keeps the phone awake, bright and audible (Plasma Mobile)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# KClock runs in the Phosh session too, but only PowerDevil lets it wake the phone
+ExecCondition=/bin/sh -c 'case "$XDG_CURRENT_DESKTOP" in *KDE*) exit 0;; esac; exit 1'
+ExecStart=/usr/bin/python3 /usr/lib/oriole-plasma/oriole-alarm
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

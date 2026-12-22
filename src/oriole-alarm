@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-alarm: a ringing alarm or timer of KClock keeps the phone awake, bright and audible (Plasma Mobile).
+
+KClock wakes the phone from sleep, but nothing keeps it awake: PowerDevil waits 30 s for the user after a wake-up by a timer and
+then sends the phone back to sleep, in the middle of the ringing and with the screen dark. A muted phone does not ring at all.
+Android's clock holds a wakelock while it rings, shows the alarm on the screen, and has a volume of its own for alarms.
+
+While something rings: a sleep lock of logind, the screen on, and the default output not muted and at least at 60 %. Afterwards
+everything is as before. KClock stops the tone after the time set in the alarm but still calls it "ringing", so the end is counted
+here. ORIOLE_ALARM_SOUND=off leaves the volume alone.
+"""
+import glob
+import json
+import os
+import signal
+import subprocess
+
+from gi.repository import Gio, GLib, GLibUnix
+
+KCLOCK = "org.kde.kclockd"
+ALARM, TIMER = "org.kde.kclock.Alarm", "org.kde.kclock.Timer"
+SAVER, SAVER_PATH = "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"
+PANEL = "/sys/class/drm/card*-DSI-*/dpms"
+AUDIBLE = 65536 * 6 // 10       # 60 % of PulseAudio, like oriole-cell-alert
+TIMER_LIMIT = 10                # min; the tone of a timer never ends by itself
+TICK = 500                      # ms
+
+
+def log(*t):
+    print(*t, flush=True)
+
+
+def run(*a):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        log("%s: %s" % (a[0], e))
+        return ""
+
+
+class Phone:
+    """everything outside of this process"""
+
+    def __init__(self, system, session):
+        self.system, self.session = system, session
+
+    def call(self, name, path, iface, method, args=None):
+        """-> tuple, or None if it failed"""
+        try:
+            return self.session.call_sync(name, path, iface, method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+        except GLib.Error as e:
+            log("%s: %s" % (method, e.message))
+            return None
+
+    def get(self, path, iface, prop):
+        r = self.call(KCLOCK, path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (iface, prop)))
+        return r[0] if r else None
+
+    def dismiss(self, path, iface):
+        self.call(KCLOCK, path, iface, "dismiss")
+
+    def lock(self):
+        """-> file descriptor, or None: logind refuses while it still finishes the last sleep"""
+        try:
+            r, fds = self.system.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+                GLib.Variant("(ssss)", ("sleep", "Clock", "Alarm is ringing", "block")), None, 0, 2000, None, None)
+            return fds.get(r.unpack()[0])
+        except GLib.Error:
+            return None
+
+    def unlock(self, fd):
+        os.close(fd)
+
+    def keep_bright(self):
+        r = self.call(SAVER, SAVER_PATH, SAVER, "Inhibit", GLib.Variant("(ss)", ("Clock", "Alarm is ringing")))
+        return r[0] if r else None
+
+    def let_dim(self, cookie):
+        self.call(SAVER, SAVER_PATH, SAVER, "UnInhibit", GLib.Variant("(u)", (cookie,)))
+
+    def bright(self):
+        for path in glob.glob(PANEL):
+            try:
+                with open(path) as f:
+                    return f.read().strip() == "On"
+            except OSError:
+                pass
+        return True
+
+    def screen(self, on):
+        run("kscreen-doctor", "--dpms", "on" if on else "off")
+
+    def sound(self):
+        """-> (name, muted, volumes) of the default output, or None"""
+        name = run("pactl", "get-default-sink").strip()
+        try:
+            for s in json.loads(run("pactl", "-f", "json", "list", "sinks") or "[]"):
+                if s["name"] == name:
+                    return name, bool(s["mute"]), [v["value"] for v in s["volume"].values()]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            log("Sound: %r" % e)
+        return None
+
+    def set_sound(self, name, muted, volumes):
+        run("pactl", "set-sink-volume", name, *map(str, volumes))
+        run("pactl", "set-sink-mute", name, "1" if muted else "0")
+
+
+class Ringing:
+    def __init__(self, phone, loud=True):
+        self.phone, self.loud = phone, loud
+        self.ends = {}          # (path, interface) -> time at which the tone ends
+        self.fd = self.cookie = self.before = self.wanted = None
+        self.was_dark = False
+
+    def changed(self, path, iface, now):
+        """KClock reports that something started or stopped ringing"""
+        key = (path, iface)
+        if self.phone.get(path, iface, "ringing"):
+            minutes = (self.phone.get(path, iface, "ringDuration") or 5) if iface == ALARM else TIMER_LIMIT
+            first = not self.ends
+            self.ends[key] = now + 60 * minutes
+            if first:
+                self.start()
+        elif self.ends.pop(key, None) is not None and not self.ends:
+            self.stop(by_itself=False)
+
+    def start(self):
+        log("ringing: staying awake")
+        self.was_dark = not self.phone.bright()
+        self.fd = self.phone.lock()
+        self.cookie = self.phone.keep_bright()
+        if self.loud:
+            self.before = self.phone.sound()
+            if self.before:
+                name, muted, volumes = self.before
+                self.wanted = (name, False, [max(v, AUDIBLE) for v in volumes])
+                if self.wanted == self.before:
+                    self.before = None
+                else:
+                    self.phone.set_sound(*self.wanted)
+
+    def tick(self, now):
+        """-> True as long as something rings"""
+        if not self.ends:
+            return False
+        if self.fd is None:
+            self.fd = self.phone.lock()
+        if not self.phone.bright():
+            self.phone.screen(True)
+        for key in [k for k, end in self.ends.items() if now >= end]:
+            del self.ends[key]
+            if key[1] == TIMER:
+                self.phone.dismiss(*key)
+        if not self.ends:
+            self.stop(by_itself=True)
+        return bool(self.ends)
+
+    def stop(self, by_itself):
+        log("ringing ended" + (" without an answer" if by_itself else ""))
+        self.ends.clear()
+        if self.before:
+            name, _, volumes = self.wanted
+            now = self.phone.sound()
+            # changed by the user in the meantime: leave it like that. Some outputs round a little
+            if now and now[0] == name and not now[1] and all(abs(a - b) < 65536 // 30 for a, b in zip(now[2], volumes)):
+                self.phone.set_sound(*self.before)
+            self.before = None
+        if self.cookie is not None:
+            self.phone.let_dim(self.cookie)
+            self.cookie = None
+        # nobody touched the phone, so no idle time runs that would switch the screen off
+        if by_itself and self.was_dark:
+            self.phone.screen(False)
+        if self.fd is not None:
+            self.phone.unlock(self.fd)
+            self.fd = None
+
+
+def main():
+    loop = GLib.MainLoop()
+    session = Gio.bus_get_sync(Gio.BusType.SESSION)
+    ringing = Ringing(Phone(Gio.bus_get_sync(Gio.BusType.SYSTEM), session), os.environ.get("ORIOLE_ALARM_SOUND") != "off")
+    timer = None
+
+    def now():
+        return GLib.get_monotonic_time() / 1e6
+
+    def tick():
+        nonlocal timer
+        if ringing.tick(now()):
+            return True
+        timer = None
+        return False
+
+    def changed(_c, _s, path, iface, _n, _a):
+        nonlocal timer
+        ringing.changed(path, iface, now())
+        if ringing.ends and timer is None:
+            timer = GLib.timeout_add(TICK, tick)
+
+    def gone(*_):
+        if ringing.ends:            # KClock crashed: its tone is gone as well
+            ringing.stop(by_itself=False)
+
+    for iface in (ALARM, TIMER):
+        session.signal_subscribe(KCLOCK, iface, "ringingChanged", None, None, 0, changed)
+    Gio.bus_watch_name_on_connection(session, KCLOCK, 0, None, gone)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
+    loop.run()
+    if ringing.ends:
+        ringing.stop(by_itself=False)
+
+
+if __name__ == "__main__":
+    main()
