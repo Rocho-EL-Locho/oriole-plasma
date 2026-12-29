@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 import urllib.request
 from unittest import mock
 
@@ -64,6 +65,18 @@ class Dav(unittest.TestCase):
         self.assertIn('username = "a\\"b"', t)
         self.assertNotIn("\n[storage evil]", t)
 
+    def test_names_from_the_server(self):
+        bad = ["../../.config/autostart/x", "..", ".", "/etc/x", "a;b", "a\\b", ".hidden", "", " x ", "n" * 300, "a:b", "a_b"]
+        names = [self.m.local(n) for n in bad]
+        for n in names:
+            self.assertRegex(n, r"^[\w -]{1,80}$")
+            self.assertEqual(os.path.dirname(os.path.realpath(self.m.CALENDARS + "/" + n + ".ics")), os.path.realpath(self.m.CALENDARS))
+        self.assertEqual(len(set(names)), len(bad))
+        self.assertEqual([self.m.local(n) for n in ("work", "Müll 2027", "a-b_c")], ["work", "Müll 2027", "a-b_c"])
+        line = next(x for x in self.m.config("https://x/", "me", None, ["../x"]).split("\n") if x.startswith("collections"))
+        safe = self.m.local("../x")
+        self.assertEqual(line, 'collections = [["%s", "%s", "../x"]]' % (safe, safe))
+
     # ---- with a server
     def server(self, *collections):
         d = self.home + "/server"
@@ -83,7 +96,7 @@ class Dav(unittest.TestCase):
         for name, kind in collections:
             body = ('<mkcol xmlns="DAV:"><set><prop><resourcetype><collection/><%s xmlns="%s"/></resourcetype></prop></set></mkcol>' % (
                 ("addressbook", "urn:ietf:params:xml:ns:carddav") if kind == "book" else ("calendar", "urn:ietf:params:xml:ns:caldav")))
-            self.http("MKCOL", "/me/%s/" % name, body)
+            self.http("MKCOL", "/me/%s/" % urllib.parse.quote(name), body)
         return "http://localhost:%d/" % PORT
 
     def http(self, method, path, body=None):
@@ -153,6 +166,18 @@ class Dav(unittest.TestCase):
         # set up again: takes back what is on the server
         self.assertEqual(self.go("setup", url, "me")[0], 0)
         self.assertEqual(len(self.cards()), 1)
+
+    @unittest.skipUnless(HAVE, "vdirsyncer or radicale is missing")
+    def test_strange_name_with_a_server(self):
+        url = self.server(("Home; work & more", "calendar"))
+        self.http("PUT", "/me/%s/e.ics" % urllib.parse.quote("Home; work & more"), EVENT % ("e", "Meeting"))
+        r, out = self.go("setup", url, "me")
+        self.assertEqual(r, 0, out)
+        name = self.m.local("Home; work & more")
+        self.assertEqual(self.kde["general", "externalCalendars"], name)
+        with open(self.kde[name, "file"]) as f:
+            self.assertIn("SUMMARY:Meeting", f.read())
+        self.assertEqual(os.listdir(self.m.CALENDARS), [name + ".ics"])
 
     @unittest.skipUnless(HAVE, "vdirsyncer or radicale is missing")
     def test_wrong_password_and_several_books(self):

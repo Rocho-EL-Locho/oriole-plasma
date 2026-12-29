@@ -17,6 +17,7 @@ if one side is suddenly empty. The password is in ~/.config/oriole-dav/password,
 import argparse
 import asyncio
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -54,8 +55,15 @@ def collections(kind, url, user, password):
     async def look():
         async with aiohttp.TCPConnector(limit_per_host=4) as connector:
             c = CardDAVStorage if kind == "contacts" else CalDAVStorage
-            return [x["collection"] async for x in c.discover(url=url, username=user, password=password, connector=connector) if x.get("collection")]
+            return [x["collection"] async for x in c.discover(url=url, username=user, password=password, connector=connector) if (x.get("collection") or "").isprintable() and x.get("collection")]
     return sorted(set(asyncio.run(look())))
+
+
+def local(name):
+    """name of a calendar on the phone. The server chooses the other one, and it could lead out of the folder ("../x") or break
+    Calindori's list (";"). A changed name gets a part that depends on the original, so that two never share a file"""
+    safe = re.sub(r"[^\w -]", "_", name)[:60].strip()
+    return safe if safe and safe == name else "%s-%s" % (safe, hashlib.sha256(name.encode()).hexdigest()[:8])
 
 
 def config(url, user, book, calendars):
@@ -93,7 +101,7 @@ path = %s
 
 [storage server_calendars]
 type = "caldav"
-%s""" % (json.dumps(calendars), json.dumps(CALENDARS + "/%s.ics"), login)
+%s""" % (json.dumps([[local(c), local(c), c] for c in calendars]), json.dumps(CALENDARS + "/%s.ics"), login)
     return out
 
 
