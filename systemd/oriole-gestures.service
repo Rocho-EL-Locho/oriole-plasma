@@ -1,0 +1,13 @@
+[Unit]
+Description=Pixel 6: power key twice for the camera, turning over silences the ringing (Plasma Mobile)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecCondition=/bin/sh -c 'case "$XDG_CURRENT_DESKTOP" in *KDE*) exit 0;; esac; exit 1'
+ExecStart=/usr/bin/python3 /usr/lib/oriole-plasma/oriole-gestures
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

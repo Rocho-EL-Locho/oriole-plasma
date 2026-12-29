@@ -1,0 +1,10 @@
+[Unit]
+Description=Pixel 6: contacts and calendars in step with the server
+ConditionPathExists=%h/.config/oriole-dav/vdirsyncer.conf
+
+[Service]
+Type=oneshot
+# not in the middle of falling asleep; without a network it ends by itself
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=oriole-dav --why=Sync /usr/bin/oriole-dav sync
+TimeoutStartSec=5min
+Nice=10

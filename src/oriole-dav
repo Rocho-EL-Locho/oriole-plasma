@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-dav: contacts and calendars of Plasma Mobile in step with a CardDAV/CalDAV server (Nextcloud, Radicale, mailbox providers ...).
+
+  oriole-dav setup URL USER [--book NAME] [--no-calendars]   asks for the password, looks at the server, syncs for the first time
+  oriole-dav sync                                            now
+  oriole-dav status
+  oriole-dav off                                             no more syncing; contacts and appointments stay on the phone
+
+Dialer, Spacebar and Phonebook read ~/.local/share/kpeoplevcard, Calindori reads single .ics files. vdirsyncer fills both, in both
+directions, once an hour while the phone is awake. It never wakes the phone and nothing runs in between. If the same entry was
+changed on both sides, the server wins, as on Android.
+
+Before the first run the contacts of the phone are copied to ~/.local/share/oriole-dav/before-first-sync. vdirsyncer refuses to go on
+if one side is suddenly empty. The password is in ~/.config/oriole-dav/password, readable only for you.
+"""
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+CONFIG = (os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")) + "/oriole-dav"
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+STATE, CALENDARS, PEOPLE = DATA + "/oriole-dav", DATA + "/oriole-dav/calendars", DATA + "/kpeoplevcard"
+VDIRSYNCER, PASSWORD = CONFIG + "/vdirsyncer.conf", CONFIG + "/password"
+TIMER = "oriole-dav.timer"
+
+
+def run(*a, **k):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, **k)
+    except OSError as e:
+        return subprocess.CompletedProcess(a, 127, "", str(e))
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.rename(path + ".new", path)
+
+
+def collections(kind, url, user, password):
+    """names of the address books or calendars on the server"""
+    import aiohttp
+    from vdirsyncer.storage.dav import CalDAVStorage, CardDAVStorage
+
+    async def look():
+        async with aiohttp.TCPConnector(limit_per_host=4) as connector:
+            c = CardDAVStorage if kind == "contacts" else CalDAVStorage
+            return [x["collection"] async for x in c.discover(url=url, username=user, password=password, connector=connector) if x.get("collection")]
+    return sorted(set(asyncio.run(look())))
+
+
+def config(url, user, book, calendars):
+    """vdirsyncer's file; values as JSON, which is the notation it expects"""
+    login = 'url = %s\nusername = %s\npassword.fetch = %s\n' % (json.dumps(url), json.dumps(user), json.dumps(["command", "cat", PASSWORD]))
+    out = "[general]\nstatus_path = %s\n" % json.dumps(STATE + "/status")
+    if book:
+        # .vcard, because that is what Phonebook writes: contacts made on the phone would never be seen otherwise
+        out += """
+[pair contacts]
+a = "phone"
+b = "server"
+collections = %s
+conflict_resolution = "b wins"
+
+[storage phone]
+type = "filesystem"
+path = %s
+fileext = ".vcard"
+
+[storage server]
+type = "carddav"
+%s""" % (json.dumps([["contacts", "own", book]]), json.dumps(PEOPLE), login)
+    if calendars:
+        out += """
+[pair calendars]
+a = "phone_calendars"
+b = "server_calendars"
+collections = %s
+conflict_resolution = "b wins"
+
+[storage phone_calendars]
+type = "singlefile"
+path = %s
+
+[storage server_calendars]
+type = "caldav"
+%s""" % (json.dumps(calendars), json.dumps(CALENDARS + "/%s.ics"), login)
+    return out
+
+
+def vdirsyncer(*a, answer=""):
+    # it writes addresses, names of collections and, on errors, whole entries: only the end of an error is shown
+    return run("vdirsyncer", "-v", "ERROR", "-c", VDIRSYNCER, *a, input=answer)
+
+
+def calindori():
+    """offer the calendars in Calindori, then let its service set the alarm for the next reminder"""
+    def read(group, key):
+        return run("kreadconfig6", "--file", "calindorirc", "--group", group, "--key", key).stdout.strip()
+
+    def put(group, key, value, *more):
+        run("kwriteconfig6", "--file", "calindorirc", "--group", group, "--key", key, *more, value)
+    known = [x for x in read("general", "externalCalendars").split(";") if x]
+    inner = [x for x in read("general", "calendars").split(";") if x]
+    new = False
+    for f in sorted(os.listdir(CALENDARS)) if os.path.isdir(CALENDARS) else ():
+        if not f.endswith(".ics"):
+            continue
+        name = f[:-4]
+        if name in inner:
+            name += " (server)"
+        if name not in known:
+            known.append(name)
+            put(name, "file", CALENDARS + "/" + f)
+            put(name, "external", "true", "--type", "bool")
+            put("general", "externalCalendars", ";".join(known))
+            new = True
+    call = ("dbus-send", "--session", "--print-reply", "--dest=org.kde.calindac", "/calindac")
+    if new:
+        run(*call, "org.kde.calindac.quit", timeout=20)     # it reads its list of files only at the start; the next call starts it again
+    r = run(*call, "org.kde.calindac.scheduleAlarmCheck", timeout=20)
+    if r.returncode:
+        print("Calindori's reminders were not told about new appointments: %s" % r.stderr.strip().split("\n")[-1][:200])
+
+
+def sync():
+    if not os.path.exists(VDIRSYNCER):
+        print("Not set up: oriole-dav setup URL USER")
+        return 1
+    r = vdirsyncer("sync")
+    calindori()
+    if r.returncode:
+        print("Not everything could be synced:\n" + "\n".join((r.stderr or r.stdout).strip().split("\n")[-4:])[-600:])
+        return 1
+    print("In step with the server.")
+    return 0
+
+
+def setup(a):
+    if not re.match(r"https://|http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/|$)", a.url):
+        print("Only https: the password would go over the network readable.")
+        return 1
+    password = getpass.getpass("Password (better one made only for this phone): ")
+    try:
+        books = collections("contacts", a.url, a.user, password)
+        calendars = [] if a.no_calendars else collections("calendars", a.url, a.user, password)
+    except ImportError as e:
+        print("Missing (as root: apk add vdirsyncer): %s" % e)
+        return 1
+    except Exception as e:  # noqa: BLE001 - whatever the server or the network says
+        print("The server cannot be used: %s" % (str(e) or type(e).__name__)[:300])
+        return 1
+    if a.book and a.book not in books:
+        print("There is no address book %r, only: %s" % (a.book, ", ".join(books) or "none"))
+        return 1
+    if len(books) > 1 and not a.book:
+        print("Several address books, choose one with --book: " + ", ".join(books))
+        return 1
+    book = a.book or (books[0] if books else None)
+    if not book and not calendars:
+        print("Neither an address book nor a calendar found there.")
+        return 1
+    if os.path.exists(VDIRSYNCER):
+        print("Already set up. First: oriole-dav off")
+        return 1
+    print("Address book: %s. Calendars: %s." % (book or "none", ", ".join(calendars) or "none"))
+    safe = STATE + "/before-first-sync"
+    if os.path.isdir(PEOPLE) and not os.path.exists(safe):
+        shutil.copytree(PEOPLE, safe)
+    for d in (PEOPLE + "/own", CALENDARS, STATE + "/status"):
+        os.makedirs(d, 0o700, exist_ok=True)
+    write(PASSWORD, password + "\n")
+    write(VDIRSYNCER, config(a.url, a.user, book, calendars))
+    # creates nothing on the server: everything named in the file was found there. It asks before it creates a file on the phone
+    r = vdirsyncer("discover", answer="y\n" * 50)
+    if r.returncode:
+        print("Setting up failed:\n" + (r.stderr or r.stdout).strip()[-600:])
+        os.unlink(VDIRSYNCER)
+        os.unlink(PASSWORD)
+        return 1
+    done = sync()
+    run("systemctl", "--user", "enable", "--now", TIMER)
+    return done
+
+
+def off():
+    run("systemctl", "--user", "disable", "--now", TIMER)
+    for f in (VDIRSYNCER, PASSWORD):
+        if os.path.exists(f):
+            os.unlink(f)
+    # with an old state, setting it up again could take missing entries for deleted ones
+    shutil.rmtree(STATE + "/status", ignore_errors=True)
+    print("Off. Contacts and appointments stay on the phone.")
+    return 0
+
+
+def status():
+    if not os.path.exists(VDIRSYNCER):
+        print("Not set up.")
+        return 0
+    n = sum(f.endswith(".vcard") for f in os.listdir(PEOPLE + "/own"))
+    print("Set up: %d contacts, %d calendars. %s" % (n, len([f for f in os.listdir(CALENDARS) if f.endswith(".ics")]),
+          run("systemctl", "--user", "is-active", TIMER).stdout.strip() == "active" and "Syncs once an hour." or "The timer does not run."))
+    return 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="oriole-dav", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="what", required=True)
+    q = s.add_parser("setup")
+    q.add_argument("url")
+    q.add_argument("user")
+    q.add_argument("--book")
+    q.add_argument("--no-calendars", action="store_true")
+    for name in ("sync", "status", "off"):
+        s.add_parser(name)
+    a = p.parse_args(argv)
+    if os.getuid() == 0:
+        print("Run this as the user of the phone, not as root.")
+        return 1
+    return setup(a) if a.what == "setup" else {"sync": sync, "status": status, "off": off}[a.what]()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

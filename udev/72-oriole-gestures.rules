@@ -1,0 +1,2 @@
+# power and volume keys of the phone, readable for the user of the session (oriole-gestures). Only these three keys, no keyboard
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys", TAG+="uaccess"

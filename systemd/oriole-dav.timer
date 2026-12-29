@@ -1,0 +1,10 @@
+[Unit]
+Description=Pixel 6: contacts and calendars once an hour, only while the phone is awake
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

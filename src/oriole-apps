@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-apps: one set of apps for calls, messages, contacts and appointments in Plasma Mobile.
+
+The phone has two sets side by side: GNOME's (Calls, Chatty, Contacts, Calendar, Clocks) and Plasma's (Dialer, Spacebar, Phonebook,
+Calindori, KClock). They keep contacts in different places, and Chatty and Spacebar both fetch text messages and delete them from
+the modem, so a message can end up in only one of them.
+
+  oriole-apps status                       what is there and what runs
+  oriole-apps plasma [--dry-run]           Plasma's set: GNOME's apps no longer start by themselves and disappear from the menu, in
+                                           Plasma only; the messages of Chatty are copied to Spacebar
+  oriole-apps undo                         as before (copied messages stay in Spacebar, nothing was ever removed from Chatty)
+  oriole-apps import-messages [--dry-run]  only copy the messages, as often as you like: none comes twice
+
+As the user of the phone, without root. Only files in the home folder change, and nothing in the Phosh session. Plasma's set, because
+Dialer, Spacebar and Phonebook share one folder of contacts, and of the calendars only Calindori wakes the phone for a reminder.
+Never prints numbers or texts of messages.
+"""
+import argparse
+import hashlib
+import html
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+MARK = "X-Oriole-Apps=true"
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+SYSTEM_AUTOSTART = os.environ.get("ORIOLE_AUTOSTART", "/etc/xdg/autostart")
+SYSTEM_APPS = os.environ.get("ORIOLE_APPLICATIONS", "/usr/share/applications")
+CHATTY = os.path.expanduser("~/.purple/chatty/db/chatty-history.db")
+SPACEBAR = DATA + "/spacebar/messages.sqlite"
+# GNOME's app -> (its replacement, package of the replacement, entry in the autostart)
+PAIRS = {"org.gnome.Calls": ("org.kde.plasma.dialer", "plasma-dialer", "org.gnome.Calls-daemon"),
+         "sm.puri.Chatty": ("org.kde.spacebar", "spacebar", "sm.puri.Chatty-daemon"),
+         "org.gnome.Contacts": ("org.kde.phonebook", "plasma-phonebook", None),
+         "org.gnome.Calendar": ("org.kde.calindori", "calindori", None),
+         "org.gnome.clocks": ("org.kde.kclock", "kclock", None)}
+
+
+# ---- Start and menu ----
+
+def without_plasma(text):
+    """the desktop file, not for KDE, with our mark. A file has either OnlyShowIn or NotShowIn"""
+    lists, rest, main = {"OnlyShowIn": None, "NotShowIn": []}, [], False
+    for line in text.splitlines():
+        if line.startswith("["):
+            main = line.strip() == "[Desktop Entry]"
+        m = main and re.match(r"(OnlyShowIn|NotShowIn|X-Oriole-Apps)\s*=(.*)", line)
+        if m:
+            lists[m[1]] = [d for d in m[2].strip().split(";") if d]
+        else:
+            rest.append(line)
+    if lists["OnlyShowIn"] is None:
+        rule = "NotShowIn=%s;" % ";".join([d for d in lists["NotShowIn"] if d != "KDE"] + ["KDE"])
+    else:
+        rule = "OnlyShowIn=%s;" % ";".join([d for d in lists["OnlyShowIn"] if d != "KDE"] or ["none"])
+    i = next((i for i, line in enumerate(rest) if line.strip() == "[Desktop Entry]"), None)
+    if i is None:
+        raise ValueError("not a desktop file")
+    return "\n".join(rest[:i + 1] + [MARK, rule] + rest[i + 1:]) + "\n"
+
+
+def ours(path):
+    try:
+        with open(path) as f:
+            return MARK in f.read().splitlines()
+    except OSError:
+        return False
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), 0o755, exist_ok=True)
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    os.rename(path + ".new", path)
+
+
+def service(name):
+    """unit that systemd made from the autostart entry"""
+    return run("systemd-escape", "--template=app-@autostart.service", name)
+
+
+def systemctl(*a):
+    return run("systemctl", "--user", *a)
+
+
+def run(*a):
+    try:
+        return subprocess.run(a, capture_output=True, text=True).stdout.strip()
+    except OSError:         # no systemd
+        return ""
+
+
+def hide(dry):
+    """-> number of problems"""
+    faults = 0
+    for app, (new, package, daemon) in PAIRS.items():
+        old = "%s/%s.desktop" % (SYSTEM_APPS, app)
+        if not os.path.exists(old):
+            continue
+        if not os.path.exists("%s/%s.desktop" % (SYSTEM_APPS, new)):
+            print("%s stays: its replacement is missing (as root: apk add %s)" % (app, package))
+            faults += 1
+            continue
+        for source, target in ((old, "%s/applications/%s.desktop" % (DATA, app)),
+                               ("%s/%s.desktop" % (SYSTEM_AUTOSTART, daemon), "%s/autostart/%s.desktop" % (CONFIG, daemon))):
+            if not os.path.exists(source):
+                continue
+            if os.path.exists(target) and not ours(target):
+                print("%s stays as it is: not made by this program" % target)
+                faults += 1
+                continue
+            print("%s %s" % ("would hide" if dry else "hidden:", os.path.basename(source)))
+            if not dry:
+                with open(source) as f:
+                    write(target, without_plasma(f.read()))
+        if daemon and not dry:
+            systemctl("stop", service(daemon))
+    if not dry:
+        systemctl("daemon-reload")
+    return faults
+
+
+def undo():
+    n = 0
+    for app, (_, _, daemon) in PAIRS.items():
+        for path in ("%s/applications/%s.desktop" % (DATA, app), "%s/autostart/%s.desktop" % (CONFIG, daemon)):
+            if ours(path):
+                os.unlink(path)
+                n += 1
+    systemctl("daemon-reload")
+    print("%d entries removed. They count from the next login on." % n if n else "Nothing to undo.")
+    return 0
+
+
+# ---- Messages ----
+
+def country():
+    m = re.match(r"[a-z]{2}_([A-Z]{2})", os.environ.get("LC_ALL") or os.environ.get("LANG") or "")
+    return m[1] if m else None
+
+
+def spelling(region):
+    """-> function: number as Spacebar writes it (libphonenumber, international), names of senders unchanged"""
+    import phonenumbers
+
+    def f(number):
+        try:
+            return phonenumbers.format_number(phonenumbers.parse(number, region), phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+        except phonenumbers.NumberParseException:
+            return number
+    return f
+
+
+def chatty_messages(path):
+    """yield (key, number, text, seconds, sent by me, state of Spacebar); only plain chats by SMS or MMS"""
+    db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    rows = db.execute("""SELECT messages.uid, threads.name, messages.body, messages.body_type, messages.time, messages.direction,
+        messages.status, threads.type, (SELECT count(*) FROM message_files WHERE message_id = messages.id), messages.subject
+        FROM messages JOIN threads ON threads.id = messages.thread_id JOIN accounts ON accounts.id = threads.account_id
+        WHERE accounts.protocol IN (1, 2) ORDER BY messages.time""")
+    for uid, name, body, kind, at, direction, status, thread, files, subject in rows:
+        if direction == 0 or status == 1:       # notes of the system, drafts
+            continue
+        text = html.unescape(body) if kind == 2 else body
+        if subject:
+            text = subject + "\n" + text
+        mine = direction == -1
+        # MessageState of Spacebar: 1 sent, 3 failed, 4 received
+        yield (hashlib.sha1(("%s\0%s\0%d" % (uid, name, at)).encode()).hexdigest()[:10], name, text, at, mine,
+               3 if status in (6, 7) else 1 if mine else 4, bool(files), thread == 1)
+    db.close()
+
+
+def import_messages(dry, spell=None):
+    if not os.path.exists(CHATTY):
+        print("Chatty has no messages.")
+        return 0
+    if not os.path.exists(SPACEBAR):
+        print("Spacebar has no database yet: open Spacebar once, then again.")
+        return 1
+    try:
+        spell = spell or spelling(country())
+    except ImportError:
+        print("py3-phonenumbers is missing (as root: apk add py3-phonenumbers)")
+        return 1
+    db = sqlite3.connect(SPACEBAR, timeout=10)
+    columns = [r[1] for r in db.execute("PRAGMA table_info(Messages)")]
+    needed = ["id", "phoneNumber", "text", "time", "read", "delivered", "sentByMe", "fromNumber"]
+    if [c for c in needed if c not in columns]:
+        print("The database of Spacebar looks different from what this program knows. Nothing changed.")
+        return 1
+    have = {}
+    for n, text, at, mine in db.execute("SELECT phoneNumber, text, time, sentByMe FROM Messages"):
+        have.setdefault((n, (text or "").strip(), bool(mine)), []).append((at or 0) / 1000)
+    ids = {r[0] for r in db.execute("SELECT id FROM Messages")}
+    new, twice, group, files = [], 0, 0, 0
+    for key, name, text, at, mine, state, with_files, is_group in chatty_messages(CHATTY):
+        if is_group:
+            group += 1
+            continue
+        if with_files:
+            files += 1
+            text = (text + "\n" if text.strip() else "") + "[attachment only in Chatty]"
+        number = spell(name)
+        times = have.setdefault((number, text.strip(), mine), [])
+        # both programs may have fetched the same message; their clocks differ by the way it took
+        if key in ids or any(abs(t - at) < 120 for t in times):
+            twice += 1
+            continue
+        ids.add(key)
+        times.append(at)
+        new.append((key, number, text, at * 1000, True, state, mine, ""))
+    print("%d messages to copy, %d are there already" % (len(new), twice) + (", %d in groups left out" % group if group else "") +
+          (", %d with attachments (only the text is copied)" % files if files else ""))
+    if new and not dry:
+        backup = "%s.before-import-%s" % (SPACEBAR, time.strftime("%Y%m%d-%H%M%S"))
+        copy = sqlite3.connect(backup)
+        with copy:
+            db.backup(copy)
+        copy.close()
+        os.chmod(backup, 0o600)
+        with db:
+            db.executemany("INSERT INTO Messages (%s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)" % ", ".join(needed), new)
+        print("Copied. The database as it was before: %s" % backup)
+    db.close()
+    return 0
+
+
+def status():
+    for app, (new, package, daemon) in PAIRS.items():
+        there = [n for n in (app, new) if os.path.exists("%s/%s.desktop" % (SYSTEM_APPS, n))]
+        hidden = ours("%s/applications/%s.desktop" % (DATA, app))
+        runs = daemon and systemctl("is-active", service(daemon)) == "active"
+        print("%-22s %s%s%s" % (app, "installed" if app in there else "not there", ", hidden in Plasma" if hidden else "", ", running" if runs else ""))
+        print("   instead %-20s %s" % (new, "installed" if new in there else "missing: apk add " + package))
+    return 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="oriole-apps", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="what", required=True)
+    s.add_parser("status")
+    s.add_parser("undo")
+    for name in ("plasma", "import-messages"):
+        s.add_parser(name).add_argument("--dry-run", action="store_true")
+    a = p.parse_args(argv)
+    if os.getuid() == 0:
+        print("Run this as the user of the phone, not as root.")
+        return 1
+    if a.what == "status":
+        return status()
+    if a.what == "undo":
+        return undo()
+    if a.what == "import-messages":
+        return import_messages(a.dry_run)
+    # first the messages: while Chatty still runs, none can get lost
+    if import_messages(a.dry_run):
+        print("Nothing hidden, so that no message gets out of sight.")
+        return 1
+    faults = hide(a.dry_run)
+    if not a.dry_run:
+        # what Chatty fetched in the meantime
+        import_messages(False)
+        print("Done%s. Log out and in once. Back: oriole-apps undo" % (" with gaps, see above" if faults else ""))
+    return 1 if faults else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

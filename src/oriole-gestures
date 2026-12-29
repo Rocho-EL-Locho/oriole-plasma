@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-gestures: two gestures of Android that Plasma Mobile does not have.
+
+- Power key twice within 0.3 s: camera (GestureLauncherService.CAMERA_POWER_DOUBLE_TAP_MAX_TIME_MS). On a locked phone the camera is
+  there after unlocking; it does not open above the lock screen, because it would show the photos to everyone.
+- Turning the ringing phone onto its face: the ringing stops, the call goes on, like "flip to silence" of Google's phone app. The
+  accelerometer (oriole-sensors, org.oriole.Tilt) only runs while it rings.
+
+The volume keys silence the ringing too, but so far only for GNOME Calls. oriole-call-audio reports the key, and this service
+ends the ringtone of Plasma's dialer.
+
+ORIOLE_DOUBLE_POWER=off, ORIOLE_FLIP=off: without the one or the other.
+"""
+import glob
+import json
+import os
+import signal
+import subprocess
+
+from gi.repository import Gio, GLib, GLibUnix
+
+MM, CALL, VOICE = "org.freedesktop.ModemManager1", "org.freedesktop.ModemManager1.Call", "org.freedesktop.ModemManager1.Modem.Voice"
+SENSORS, SENSORS_PATH, TILT = "net.hadess.SensorProxy", "/net/hadess/SensorProxy", "org.oriole.Tilt"
+KEYS, KEYS_PATH = "org.oriole.Call", "/org/oriole/Call"
+POWER, POWER_PATH = "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement"
+PANEL = "/sys/class/drm/card*-DSI-*/dpms"
+CAMERA = "org.kde.plasma.camera.desktop"
+KEY_DEVICE, KEY_POWER = "gpio-keys", 116
+DOUBLE = 0.3                    # s between the two presses
+RINGING, WAITING = 3, 6
+RINGERS = ("kde-telephony-daemon",)     # programs whose sound is a ringtone
+
+
+def log(*t):
+    print(*t, flush=True)
+
+
+class Phone:
+    """everything outside of this process"""
+
+    def __init__(self, system, session):
+        self.system, self.session = system, session
+
+    def run(self, *a):
+        try:
+            return subprocess.run(a, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            log("%s: %s" % (a[0], e))
+            return ""
+
+    def screen_off(self):
+        for p in glob.glob(PANEL):
+            with open(p) as f:
+                return f.read().strip() == "Off"
+        return False
+
+    def wake(self):
+        self.session.call(POWER, POWER_PATH, POWER, "wakeup", None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None, None)
+
+    def camera(self):
+        """as a program of its own: it must not end together with this service"""
+        try:
+            app = Gio.DesktopAppInfo.new(CAMERA)
+        except (AttributeError, TypeError):         # newer GLib moved it
+            app = None
+        name = app.get_executable() if app else "plasma-camera"
+        self.run("systemd-run", "--user", "--collect", "--slice=app.slice", "--description=Camera", name)
+
+    def end_ringtone(self):
+        """end the stream instead of muting it: PulseAudio would remember the muting for the next call"""
+        try:
+            streams = json.loads(self.run("pactl", "-f", "json", "list", "sink-inputs") or "[]")
+        except ValueError:
+            streams = []
+        found = [s["index"] for s in streams if os.path.basename(s.get("properties", {}).get("application.process.binary", "")) in RINGERS]
+        for i in found:
+            self.run("pacmd", "kill-sink-input", str(i))
+        return len(found)
+
+    def tilt(self, on, done=None):
+        """claim or release; done(value now)"""
+        def answer(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error as e:
+                log("Position of the phone:", e.message)
+                return
+            if done:
+                bus.call(SENSORS, SENSORS_PATH, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (SENSORS, "AccelerometerTilt")),
+                         None, 0, 3000, None, lambda b, r: done(b.call_finish(r).unpack()[0]))
+        self.system.call(SENSORS, SENSORS_PATH, TILT, "Claim" if on else "Release", None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None, answer)
+
+
+class DoublePower:
+    def __init__(self, phone, later=GLib.timeout_add):
+        self.phone, self.later, self.last = phone, later, None
+
+    def key(self, code, value, at):
+        """at: time of the event from the kernel, so that a busy phone does not matter"""
+        if value != 1:
+            return
+        if code != KEY_POWER:           # another key in between, e.g. for a screenshot
+            self.last = None
+            return
+        last, self.last = self.last, at
+        if last is None or not 0 < at - last <= DOUBLE:
+            return
+        self.last = None                # three presses are not two double ones
+        log("Power key twice: camera")
+        self.phone.camera()
+        # From the dark, the second press has switched the screen off again
+        for ms in (250, 800):
+            self.later(ms, self.light)
+
+    def light(self):
+        if self.phone.screen_off():
+            self.phone.wake()
+        return False
+
+
+class Ringing:
+    def __init__(self, phone, flip=True):
+        self.phone, self.flip = phone, flip
+        self.calls, self.on, self.first = set(), False, None
+
+    def call(self, path, state):
+        (self.calls.add if state == RINGING else self.calls.discard)(path)
+        on = bool(self.calls)
+        if on == self.on:
+            return
+        self.on, self.first = on, None
+        if self.flip:
+            self.phone.tilt(on, self.position if on else None)
+
+    def position(self, tilt):
+        if not self.on or tilt == "undefined":
+            return
+        if self.first is None:          # lying on its face already: not a gesture
+            self.first = tilt
+        elif self.first == "face-down":
+            self.first = tilt
+        elif tilt == "face-down":
+            self.first = tilt
+            self.silence("turned over")
+
+    def silence(self, why):
+        if self.on:
+            n = self.phone.end_ringtone()
+            log("Ringing silenced (%s)%s" % (why, "" if n else ", no ringtone found"))
+
+
+def follow_keys(double):
+    """the built-in keys; udev gives them to the user of the session"""
+    from evdev import InputDevice, list_devices
+    for p in list_devices():
+        try:
+            d = InputDevice(p)
+        except OSError:
+            continue
+        if d.name != KEY_DEVICE:
+            d.close()
+            continue
+
+        def read(_fd, condition, d=d):
+            if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+                return GLib.SOURCE_REMOVE
+            try:
+                for e in d.read():
+                    if e.type == 1:
+                        double.key(e.code, e.value, e.timestamp())
+            except BlockingIOError:
+                pass
+            return GLib.SOURCE_CONTINUE
+        GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, d.fd, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, read)
+        return True
+    log("Power key not readable")
+    return False
+
+
+def follow_calls(system, ringing):
+    system.signal_subscribe(MM, CALL, "StateChanged", None, None, 0, lambda c, s, p, i, n, a: ringing.call(p, a.unpack()[1]))
+    system.signal_subscribe(MM, VOICE, "CallDeleted", None, None, 0, lambda c, s, p, i, n, a: ringing.call(a.unpack()[0], 0))
+    Gio.bus_watch_name_on_connection(system, MM, 0, None, lambda *_: [ringing.call(p, 0) for p in list(ringing.calls)])
+    system.signal_subscribe(SENSORS, "org.freedesktop.DBus.Properties", "PropertiesChanged", SENSORS_PATH, None, 0,
+                            lambda c, s, p, i, n, a: (lambda v: v is not None and ringing.position(v))(a.unpack()[1].get("AccelerometerTilt")))
+    system.signal_subscribe(KEYS, KEYS, "RingingSilenced", KEYS_PATH, None, 0, lambda *_: ringing.silence("key"))
+
+
+def main():
+    loop = GLib.MainLoop()
+    system, session = Gio.bus_get_sync(Gio.BusType.SYSTEM), Gio.bus_get_sync(Gio.BusType.SESSION)
+    phone = Phone(system, session)
+    if os.environ.get("ORIOLE_DOUBLE_POWER") != "off":
+        follow_keys(DoublePower(phone))
+    follow_calls(system, Ringing(phone, os.environ.get("ORIOLE_FLIP") != "off"))
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()
