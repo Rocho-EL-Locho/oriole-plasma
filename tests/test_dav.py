@@ -60,6 +60,50 @@ class Dav(unittest.TestCase):
             self.assertEqual(self.go("setup", url, "me")[0], 1, url)
         self.assertFalse(os.path.exists(self.m.CONFIG))
 
+    def lock(self, refusals):
+        """a systemd-inhibit that is refused some times first, as by logind right after waking up"""
+        count, state = self.home + "/count", self.home + "/state"
+        open(count, "w").close()
+        script = self.home + "/inhibit"
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho >> %s\n[ $(wc -l < %s) -gt %d ] || exit 1\necho held > %s\n\"$@\"\necho released > %s\n"
+                    % (count, count, refusals, state, state))
+        os.chmod(script, 0o700)
+        self.m.INHIBIT[0:self.m.INHIBIT.index("sh")] = [script]
+        self.m.LOCK_PAUSE = 0.01
+        self.m.write(self.m.VDIRSYNCER, "x")
+        seen = []
+
+        def held():
+            if not os.path.exists(state):
+                return "none"
+            with open(state) as f:
+                return f.read().strip()
+
+        def vdirsyncer(*a, **k):
+            seen.append(held())
+            return subprocess.CompletedProcess(a, 0, "", "")
+        self.m.vdirsyncer = vdirsyncer
+        r, out = self.go("sync")
+        return r, seen, held(), out
+
+    def test_awake_while_syncing(self):
+        """the timer usually fires in the moment the phone wakes up, when logind does not give a lock yet"""
+        for refusals in (0, 3):
+            self.setUp()
+            self.assertEqual(self.lock(refusals)[:3], (0, ["held"], "released"), refusals)
+
+    def test_syncs_without_a_lock(self):
+        r, seen, _, out = self.lock(10 ** 6)
+        self.assertEqual((r, seen), (0, ["none"]))
+        self.assertIn("without", out)
+        self.setUp()
+        self.m.INHIBIT[0] = "/nonexistent"
+        self.m.LOCK_PAUSE = 0.01
+        self.m.write(self.m.VDIRSYNCER, "x")
+        self.m.vdirsyncer = lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
+        self.assertEqual(self.go("sync")[0], 0)
+
     def test_quotes_in_the_name(self):
         t = self.m.config('https://x/"\n[storage evil]', 'a"b', "book", ["c"])
         self.assertIn('username = "a\\"b"', t)

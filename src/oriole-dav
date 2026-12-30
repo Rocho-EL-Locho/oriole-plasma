@@ -24,12 +24,15 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 CONFIG = (os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")) + "/oriole-dav"
 DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
 STATE, CALENDARS, PEOPLE = DATA + "/oriole-dav", DATA + "/oriole-dav/calendars", DATA + "/kpeoplevcard"
 VDIRSYNCER, PASSWORD = CONFIG + "/vdirsyncer.conf", CONFIG + "/password"
 TIMER = "oriole-dav.timer"
+INHIBIT = ["systemd-inhibit", "--what=sleep", "--mode=block", "--who=oriole-dav", "--why=Sync", "sh", "-c", "echo held; exec cat"]
+LOCK_TRIES, LOCK_PAUSE = 10, 1
 
 
 def run(*a, **k):
@@ -105,6 +108,30 @@ type = "caldav"
     return out
 
 
+class Awake:
+    """not in the middle of falling asleep. The timer usually fires in the moment the phone wakes up, and logind refuses a lock as long
+    as it still finishes the sleep: ask again. Better without a lock than not at all"""
+
+    def __enter__(self):
+        self.lock = None
+        for n in range(LOCK_TRIES):
+            if n:
+                time.sleep(LOCK_PAUSE)
+            try:
+                p = subprocess.Popen(INHIBIT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                break
+            if p.stdout.readline():     # it only runs once the lock is there
+                self.lock = p
+                return
+            p.communicate()
+        print("Syncing without a sleep lock.")
+
+    def __exit__(self, *_):
+        if self.lock:
+            self.lock.communicate()     # closes its input, that ends it
+
+
 def vdirsyncer(*a, answer=""):
     # it writes addresses, names of collections and, on errors, whole entries: only the end of an error is shown
     return run("vdirsyncer", "-v", "ERROR", "-c", VDIRSYNCER, *a, input=answer)
@@ -144,8 +171,9 @@ def sync():
     if not os.path.exists(VDIRSYNCER):
         print("Not set up: oriole-dav setup URL USER")
         return 1
-    r = vdirsyncer("sync")
-    calindori()
+    with Awake():
+        r = vdirsyncer("sync")
+        calindori()
     if r.returncode:
         print("Not everything could be synced:\n" + "\n".join((r.stderr or r.stdout).strip().split("\n")[-4:])[-600:])
         return 1
