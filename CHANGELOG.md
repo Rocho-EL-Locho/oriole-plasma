@@ -4,7 +4,7 @@
 
 Nothing of this was tried on the phone yet.
 
-- New: `oriole-gestures`. Power key twice opens the camera; turning the ringing phone over ends the ringtone. The volume keys now
+- New: `oriole-gestures`. Power key twice opens the camera, without locking the phone in between (needs `powerdevil` r103); turning the ringing phone over ends the ringtone. The volume keys now
   silence Plasma's dialer too, until now only GNOME Calls.
 - New: `oriole-apps` chooses Plasma's set of apps for calls, messages, contacts and appointments and copies the messages of Chatty to
   Spacebar. Tried with the real databases of Chatty 0.8.9 and Spacebar 6.8.4 on a PC.

@@ -22,6 +22,9 @@ class Fake:
     def __init__(self):
         self.done, self.dark, self.tell = [], False, None
 
+    def keep_unlocked(self):
+        self.done.append("keep")
+
     def camera(self):
         self.done.append("camera")
 
@@ -55,17 +58,18 @@ class DoublePower(unittest.TestCase):
         return p.done
 
     def test_times(self):
-        self.assertEqual(self.press(10, 10.25), ["camera"])
-        self.assertEqual(self.press(10, 10.35), [])
+        once = ["keep", "camera", "keep", "keep"]
+        self.assertEqual(self.press(10, 10.25), once)
+        self.assertEqual(self.press(10, 10.35), [])                     # one press after the other: locks as always
         self.assertEqual(self.press(10), [])
-        self.assertEqual(self.press(10, 11, 11.2), ["camera"])          # the second and third
-        self.assertEqual(self.press(10, 10.2, 10.4), ["camera"])        # only once
-        self.assertEqual(self.press(10, 10.2, 10.4, 10.6), ["camera", "camera"])
+        self.assertEqual(self.press(10, 11, 11.2), once)                # the second and third
+        self.assertEqual(self.press(10, 10.2, 10.4), once)              # only once
+        self.assertEqual(self.press(10, 10.2, 10.4, 10.6).count("camera"), 2)
         self.assertEqual(self.press(10, (10.1, 114), 10.2), [])         # volume key in between
         self.assertEqual(self.press(10, 9.9), [])                       # clock set back
 
     def test_from_the_dark(self):
-        self.assertEqual(self.press(10, 10.2, dark=True), ["camera", "wake"])
+        self.assertEqual(self.press(10, 10.2, dark=True), ["keep", "camera", "keep", "wake", "keep"])
 
 
 class Ringing(unittest.TestCase):
@@ -107,6 +111,35 @@ class Ringing(unittest.TestCase):
         r = g.Ringing(self.p, flip=False)
         r.call("/1", 3)
         self.assertEqual(self.p.done, [])
+
+
+class KeepUnlocked(unittest.TestCase):
+    """the call that PowerDevil of the fork understands"""
+    XML = """<node><interface name="org.kde.Solid.PowerManagement.Actions.DPMS">
+    <method name="keepUnlocked"><arg type="b" direction="out"/></method></interface></node>"""
+
+    def test_call(self):
+        bus = Gio.TestDBus.new(Gio.TestDBusFlags.NONE)
+        bus.up()
+        self.addCleanup(bus.stop)
+        fl = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        v, w = [Gio.DBusConnection.new_for_address_sync(bus.get_bus_address(), fl, None, None) for _ in range(2)]
+        calls = []
+        w.register_object("/org/kde/Solid/PowerManagement/Actions/DPMS", Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces[0],
+                          lambda c, s, p, i, m, a, r: (calls.append(m), r.return_value(GLib.Variant("(b)", (True,)))), None, None)
+        phone = g.Phone(v, v)
+
+        def settle():
+            c, e = GLib.MainContext.default(), time.monotonic() + 0.2
+            while time.monotonic() < e:
+                c.iteration(False) or time.sleep(0.005)
+        phone.keep_unlocked()           # no PowerDevil, or one without the call: nothing happens
+        settle()
+        self.assertEqual(calls, [])
+        w.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (g.POWER, 0)), None, 0, 2000, None)
+        phone.keep_unlocked()
+        settle()
+        self.assertEqual(calls, ["keepUnlocked"])
 
 
 class Bus(unittest.TestCase):

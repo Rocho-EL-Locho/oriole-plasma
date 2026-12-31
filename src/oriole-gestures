@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """oriole-gestures: two gestures of Android that Plasma Mobile does not have.
 
-- Power key twice within 0.3 s: camera (GestureLauncherService.CAMERA_POWER_DOUBLE_TAP_MAX_TIME_MS). On a locked phone the camera is
-  there after unlocking; it does not open above the lock screen, because it would show the photos to everyone.
+- Power key twice within 0.3 s: camera (GestureLauncherService.CAMERA_POWER_DOUBLE_TAP_MAX_TIME_MS). The first press turns the screen
+  off; as on Android the phone is not locked then if the second one follows (KeyguardViewMediator, CAMERA_GESTURE_PREVENT_LOCK). That
+  needs powerdevil from the fork, which waits a moment before it locks. On a locked phone the camera is there after unlocking; it does
+  not open above the lock screen, because it would show the photos to everyone.
 - Turning the ringing phone onto its face: the ringing stops, the call goes on, like "flip to silence" of Google's phone app. The
   accelerometer (oriole-sensors, org.oriole.Tilt) only runs while it rings.
 
@@ -58,6 +60,11 @@ class Phone:
     def wake(self):
         self.session.call(POWER, POWER_PATH, POWER, "wakeup", None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None, None)
 
+    def keep_unlocked(self):
+        """drop the lock of the first press; without effect if the phone is locked already"""
+        self.session.call(POWER, POWER_PATH + "/Actions/DPMS", POWER + ".Actions.DPMS", "keepUnlocked", None, None,
+                          Gio.DBusCallFlags.NO_AUTO_START, 3000, None, None)
+
     def camera(self):
         """as a program of its own: it must not end together with this service"""
         try:
@@ -108,12 +115,14 @@ class DoublePower:
             return
         self.last = None                # three presses are not two double ones
         log("Power key twice: camera")
+        self.phone.keep_unlocked()      # first: PowerDevil waits 0.4 s from the release of the key
         self.phone.camera()
-        # From the dark, the second press has switched the screen off again
-        for ms in (250, 800):
+        # From the dark, the second press has switched the screen off again, when the key was released
+        for ms in (250, 600):
             self.later(ms, self.light)
 
     def light(self):
+        self.phone.keep_unlocked()
         if self.phone.screen_off():
             self.phone.wake()
         return False
