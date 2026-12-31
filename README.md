@@ -29,10 +29,10 @@ Part of the unofficial [Pixel 6 port of Nura (formerly postmarketOS)](https://gi
   lock until the alarm is dismissed or its ringing time is over. Like on Android an alarm also sounds on a muted phone:
   the default output is unmuted and raised to at least 60 % and set back afterwards, unless the user changed it meanwhile.
   A timer is dismissed after 10 minutes, because KClock would repeat its tone forever.
-- **Gestures**, **not tried on the phone yet**: pressing the power key twice within 0.3 s opens the camera, as on Android. On a locked
+- **Gestures**: pressing the power key twice within 0.3 s opens the camera, as on Android. On a locked
   phone it is there after unlocking; it does not open above the lock screen, because it would show the photos to everyone.
   Turning the ringing phone onto its face ends the ringtone, the call goes on; the accelerometer only runs while it rings. The
-  volume keys end the ringtone of Plasma's dialer too.
+  volume keys end the ringtone of Plasma's dialer too. **These two are not tried on the phone yet.**
 - **One set of apps**, **not tried on the phone yet**: GNOME's and Plasma's apps are installed side by side, keep contacts in different
   places, and Chatty and Spacebar both take text messages from the modem. `oriole-apps plasma` copies the messages of Chatty to
   Spacebar and hides GNOME's apps in Plasma, for your user only; in Phosh everything stays. `oriole-apps undo` takes it back.

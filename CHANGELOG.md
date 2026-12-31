@@ -1,14 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-31)
 
-Nothing of this was tried on the phone yet.
-
-- New: `oriole-gestures`. Power key twice opens the camera, without locking the phone in between (needs `powerdevil` r103); turning the ringing phone over ends the ringtone. The volume keys now
-  silence Plasma's dialer too, until now only GNOME Calls.
+- New: `oriole-gestures`. Power key twice opens the camera, without locking the phone in between (needs `powerdevil`
+  r103); tried on the phone, also locked, with the screen off and with a single press. Turning the ringing phone over ends the ringtone
+  (needs `oriole-sensors` 1.1.0). The volume keys now silence Plasma's dialer too, until now only GNOME Calls. **The ringtone part is not
+  tried on the phone yet.**
 - New: `oriole-apps` chooses Plasma's set of apps for calls, messages, contacts and appointments and copies the messages of Chatty to
-  Spacebar. Tried with the real databases of Chatty 0.8.9 and Spacebar 6.8.4 on a PC.
-- New: `oriole-dav` syncs contacts and calendars with a CardDAV/CalDAV server through vdirsyncer.
+  Spacebar. Tried with the real databases of Chatty 0.8.9 and Spacebar 6.8.4 on a PC, **not on the phone yet**.
+- New: `oriole-dav` syncs contacts and calendars with a CardDAV/CalDAV server through vdirsyncer. Tried against Radicale on a PC,
+  **not on the phone yet**.
+- New dependencies: `py3-evdev`, `py3-phonenumbers`, `vdirsyncer`.
 
 ## 1.3.0 (2026-12-22)
 
